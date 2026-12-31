@@ -1,0 +1,244 @@
+name: Fleet PR automerge
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review, labeled]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  pull_request_review_comment:
+    types: [created, edited, deleted]
+  issue_comment:
+    types: [created, edited, deleted]
+  check_suite:
+    types: [completed]
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+    inputs:
+      pr-number:
+        description: Pull request number to retry; blank retries all eligible PRs
+        required: false
+        type: string
+
+permissions: {}
+
+jobs:
+  discover:
+    # Filter before requesting a runner. Discovery still rechecks live eligibility.
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'check_suite' && github.event.check_suite.pull_requests[0].number) ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+       github.event.issue.state == 'open' && contains(github.event.issue.labels.*.name, 'fleet-automerge')) ||
+      (github.event.pull_request.state == 'open' && contains(github.event.pull_request.labels.*.name, 'fleet-automerge'))
+    # Supersede read-only single-PR discovery; unique run IDs preserve multi-PR scans.
+    concurrency:
+      group: fleet-discover-${{ github.event.pull_request.number || github.event.issue.number || (!github.event.check_suite.pull_requests[1].number && github.event.check_suite.pull_requests[0].number) || format('run-{0}', github.run_id) }}
+      cancel-in-progress: true
+    permissions:
+      pull-requests: read
+    timeout-minutes: 5
+    # Read-only discovery yields to normal i5 CI.
+    runs-on: ${{ (vars.FLEET_I5_RUNNERS == 'true' && fromJSON('["Linux","X64","fleet-i5-automerge"]') || fromJSON('["Linux","fleet-ci"]')) }}
+    outputs:
+      pr-numbers: ${{ steps.list.outputs.pr-numbers }}
+    steps:
+      - id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CODEX_REVIEWER: ${{ vars.FLEET_CODEX_REVIEW_LOGIN || '' }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RELEASE_WORKFLOW: ${{ vars.FLEET_RELEASE_WORKFLOW || '' }}
+          REQUESTED_PR_NUMBER: ${{ inputs.pr-number || '' }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            schedule)
+              candidates="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" --jq '.[] | select(.head.repo.full_name == .base.repo.full_name and (.head.ref == "fleet/sync" or .user.login == "oleg-koval") and any(.labels[]; .name == "fleet-automerge")) | .number' | jq -Rsc 'split("\n") | map(select(length > 0) | tonumber)')"
+              if [[ "$RUN_ATTEMPT" -gt 1 && -n "$RELEASE_WORKFLOW" ]]; then
+                merged="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=closed&per_page=100" --jq '.[] | select(.merged_at != null and .head.repo.full_name == .base.repo.full_name and (.head.ref == "fleet/sync" or .user.login == "oleg-koval") and any(.labels[]; .name == "fleet-automerge")) | .number' | while IFS= read -r number; do gh api "repos/$GITHUB_REPOSITORY/pulls/$number" --jq 'select(.merged_by.login == "github-actions" or .merged_by.login == "github-actions[bot]") | .number'; done | jq -Rsc 'split("\n") | map(select(length > 0) | tonumber)')"
+                candidates="$(jq -cn --argjson open "$candidates" --argjson merged "$merged" '$open + $merged | unique')"
+              fi
+              ;;
+            workflow_dispatch)
+              if [[ -n "$REQUESTED_PR_NUMBER" ]]; then
+                if [[ ! "$REQUESTED_PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+                  echo "Invalid pull request number: $REQUESTED_PR_NUMBER" >&2
+                  exit 1
+                fi
+                candidates="[$REQUESTED_PR_NUMBER]"
+              else
+                candidates="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" --jq '.[] | select(.head.repo.full_name == .base.repo.full_name and (.head.ref == "fleet/sync" or .user.login == "oleg-koval") and any(.labels[]; .name == "fleet-automerge")) | .number' | jq -Rsc 'split("\n") | map(select(length > 0) | tonumber)')"
+                if [[ "$RUN_ATTEMPT" -gt 1 && -n "$RELEASE_WORKFLOW" ]]; then
+                  merged="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=closed&per_page=100" --jq '.[] | select(.merged_at != null and .head.repo.full_name == .base.repo.full_name and (.head.ref == "fleet/sync" or .user.login == "oleg-koval") and any(.labels[]; .name == "fleet-automerge")) | .number' | while IFS= read -r number; do gh api "repos/$GITHUB_REPOSITORY/pulls/$number" --jq 'select(.merged_by.login == "github-actions" or .merged_by.login == "github-actions[bot]") | .number'; done | jq -Rsc 'split("\n") | map(select(length > 0) | tonumber)')"
+                  candidates="$(jq -cn --argjson open "$candidates" --argjson merged "$merged" '$open + $merged | unique')"
+                fi
+              fi
+              ;;
+            check_suite)
+              candidates="$(jq -c '[.check_suite.pull_requests[]?.number | select(type == "number")] | unique' "$GITHUB_EVENT_PATH")"
+              ;;
+            issue_comment)
+              candidates="$(jq -c '[.issue | select(.pull_request != null) | .number | select(type == "number")]' "$GITHUB_EVENT_PATH")"
+              ;;
+            *)
+              candidates="$(jq -c '[.pull_request.number | select(type == "number")]' "$GITHUB_EVENT_PATH")"
+              ;;
+          esac
+          pr_numbers='[]'
+          while IFS= read -r number; do
+            [[ "$number" =~ ^[1-9][0-9]*$ ]] || continue
+            pull="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number")"
+            eligible="$(jq -r '(.head.repo.full_name == .base.repo.full_name) and (.head.ref == "fleet/sync" or .user.login == "oleg-koval") and any(.labels[]; .name == "fleet-automerge") and all(.labels[]; (.name | ascii_downcase) != "manual-only")' <<< "$pull")"
+            head_sha="$(jq -r '.head.sha' <<< "$pull")"
+            if [[ "$eligible" == "true" && -n "$CODEX_REVIEWER" ]]; then
+              reviews="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$number/reviews?per_page=100" | jq -s '.')"
+              codex_positive="$(jq -r --arg head "$head_sha" --arg reviewer "${CODEX_REVIEWER,,}" 'add | map(select(.commit_id == $head and .user.type == "Bot" and (.user.login | ascii_downcase) == $reviewer)) | group_by(.user.login) | map(last) | any(.state == "APPROVED" or .state == "COMMENTED")' <<< "$reviews")"
+              [[ "$codex_positive" == "true" ]] || eligible=false
+            else
+              eligible=false
+            fi
+            if [[ "$eligible" == "true" ]]; then
+              pr_numbers="$(jq -c --argjson number "$number" '. + [$number]' <<< "$pr_numbers")"
+            fi
+          done < <(jq -r '.[]' <<< "$candidates")
+          count="$(jq 'length' <<< "$pr_numbers")"
+          if (( count > 255 )); then
+            echo "Found $count Fleet PRs, exceeding GitHub's 256-job workflow limit; refusing to skip retries." >&2
+            exit 1
+          fi
+          printf 'pr-numbers=%s\n' "$pr_numbers" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+  automerge:
+    needs: discover
+    if: needs.discover.result == 'success' && needs.discover.outputs.pr-numbers != '[]'
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+      issues: read
+      checks: read
+      statuses: read
+    timeout-minutes: 10
+    # Write credentials only enter the isolated privileged pool.
+    runs-on: ${{ (vars.FLEET_I5_RUNNERS == 'true' && fromJSON('["Linux","X64","fleet-i5-sync"]') || fromJSON('["Linux","fleet-sync"]')) }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        pr-number: ${{ fromJSON(needs.discover.outputs.pr-numbers) }}
+    concurrency:
+      group: fleet-automerge-${{ matrix.pr-number }}
+      cancel-in-progress: false
+    steps:
+      - name: Validate immutable automerge source
+        env:
+          ACTION_SHA: ${{ vars.FLEET_AUTOMERGE_ACTION_SHA }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$ACTION_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "FLEET_AUTOMERGE_ACTION_SHA must identify a reviewed action commit" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: oleg-koval/pr-automerge-github-action
+          ref: ${{ vars.FLEET_AUTOMERGE_ACTION_SHA }}
+          path: .fleet-automerge-action
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Build pinned automerge action
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          # Refuse old action versions that conflate suppression and eligibility.
+          grep -q '^  suppress-comments:' .fleet-automerge-action/action.yml
+          grep -q '^  required-reviewer-logins:' .fleet-automerge-action/action.yml
+          grep -q '^  expected-head-sha:' .fleet-automerge-action/action.yml
+          go build -C .fleet-automerge-action -o "$RUNNER_TEMP/fleet-automerge" ./cmd/pr-automerge-action
+      - name: Recheck current-head Codex review
+        id: reviewed-head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CODEX_REVIEWER: ${{ vars.FLEET_CODEX_REVIEW_LOGIN || '' }}
+          PR_NUMBER: ${{ matrix.pr-number }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CODEX_REVIEWER" ]; then
+            echo "FLEET_CODEX_REVIEW_LOGIN is not configured; refusing to merge" >&2
+            exit 1
+          fi
+          pull="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")"
+          head_sha="$(jq -r '.head.sha' <<< "$pull")"
+          if ! jq -e '(.head.repo.full_name == .base.repo.full_name) and (.head.ref == "fleet/sync" or .user.login == "oleg-koval") and any(.labels[]; .name == "fleet-automerge") and all(.labels[]; (.name | ascii_downcase) != "manual-only")' <<< "$pull" >/dev/null; then
+            echo "PR is no longer same-repository, eligible, and opted in" >&2
+            exit 1
+          fi
+          reviews="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews?per_page=100" | jq -s '.')"
+          if ! jq -e --arg head "$head_sha" --arg reviewer "${CODEX_REVIEWER,,}" 'add | map(select(.commit_id == $head and .user.type == "Bot" and (.user.login | ascii_downcase) == $reviewer)) | group_by(.user.login) | map(last) | any(.state == "APPROVED" or .state == "COMMENTED")' <<< "$reviews" >/dev/null; then
+            echo "No completed Codex review for current head $head_sha" >&2
+            exit 1
+          fi
+          printf 'expected-head-sha=%s\n' "$head_sha" >> "$GITHUB_OUTPUT"
+      - name: Check whether PR was already merged
+        id: premerge
+        if: vars.FLEET_RELEASE_WORKFLOW != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ matrix.pr-number }}
+        run: |
+          set -euo pipefail
+          pull="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json mergedAt)"
+          already_merged="$(jq -r 'if .mergedAt == null then "false" else "true" end' <<< "$pull")"
+          printf 'already-merged=%s\n' "$already_merged" >> "$GITHUB_OUTPUT"
+      - name: Run pinned automerge action
+        env:
+          INPUT_GITHUB_TOKEN: ${{ github.token }}
+          INPUT_BOT_LOGINS: oleg-koval-fleet[bot],oleg-koval
+          INPUT_MAINTAINER_HANDLES: oleg-koval
+          INPUT_IGNORED_CHECK_NAMES: automerge,automerge (${{ matrix.pr-number }})
+          INPUT_AUTOMERGE_WORKFLOW_PATH: .github/workflows/fleet-automerge.yml
+          INPUT_NO_PR_COMMENTS: 'false'
+          INPUT_SUPPRESS_COMMENTS: 'true'
+          INPUT_REQUIRED_REVIEWER_LOGINS: ${{ vars.FLEET_CODEX_REVIEW_LOGIN }}
+          INPUT_EXPECTED_HEAD_SHA: ${{ steps.reviewed-head.outputs.expected-head-sha }}
+          INPUT_WAIT_TIMEOUT: 0s
+          INPUT_PR_NUMBER: ${{ matrix.pr-number }}
+        run: '"$RUNNER_TEMP/fleet-automerge"'
+      - name: Start release workflow after merge
+        # A re-run after a failed dispatch sees the PR already merged; the run-name dedupe below prevents a second release.
+        if: vars.FLEET_RELEASE_WORKFLOW != '' && (steps.premerge.outputs.already-merged == 'false' || github.run_attempt != '1')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ matrix.pr-number }}
+          RELEASE_WORKFLOW: ${{ vars.FLEET_RELEASE_WORKFLOW }}
+        run: |
+          set -euo pipefail
+          pull="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json baseRefName,mergedAt,mergeCommit,mergedBy)"
+          if ! jq -e '.mergedAt != null' <<< "$pull" >/dev/null; then
+            echo "PR #$PR_NUMBER was not merged"
+            exit 0
+          fi
+          base_ref="$(jq -r '.baseRefName' <<< "$pull")"
+          merge_sha="$(jq -r '.mergeCommit.oid' <<< "$pull")"
+          merged_at="$(jq -r '.mergedAt' <<< "$pull")"
+          merged_by="$(jq -r '.mergedBy.login // ""' <<< "$pull")"
+          merged_by="${merged_by#app/}"
+          if [[ "$merged_by" != "github-actions" && "$merged_by" != "github-actions[bot]" ]]; then
+            echo "PR #$PR_NUMBER was merged by $merged_by; push workflows handle human merges"
+            exit 0
+          fi
+          runs="$(gh api --method GET --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/$RELEASE_WORKFLOW/runs" -f event=workflow_dispatch -f branch="$base_ref" -f created=">=$merged_at" -F per_page=100 | jq -s '.')"
+          if jq -e --arg merge_sha "$merge_sha" '[.[].workflow_runs[]? | select((.display_title // "") | contains($merge_sha))] | length > 0' <<< "$runs" >/dev/null; then
+            echo "Release workflow already has a run for merge $merge_sha"
+            exit 0
+          fi
+          gh workflow run "$RELEASE_WORKFLOW" --repo "$GITHUB_REPOSITORY" --ref "$base_ref" -f "release-key=$merge_sha"
+        shell: bash
