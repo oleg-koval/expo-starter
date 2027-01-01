@@ -24,14 +24,16 @@ permissions: {}
 
 jobs:
   discover:
+    # Public repositories use GitHub runners. Private ones need i5 runners, or the job would queue forever.
     # Filter before requesting a runner. Discovery still rechecks live eligibility.
     if: >-
+      (github.event.repository.visibility == 'public' || vars.FLEET_I5_RUNNERS == 'true') && (
       github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'check_suite' && github.event.check_suite.pull_requests[0].number) ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
        github.event.issue.state == 'open' && contains(github.event.issue.labels.*.name, 'fleet-automerge')) ||
-      (github.event.pull_request.state == 'open' && contains(github.event.pull_request.labels.*.name, 'fleet-automerge'))
+      (github.event.pull_request.state == 'open' && contains(github.event.pull_request.labels.*.name, 'fleet-automerge')))
     # Supersede read-only single-PR discovery; unique run IDs preserve multi-PR scans.
     concurrency:
       group: fleet-discover-${{ github.event.pull_request.number || github.event.issue.number || (!github.event.check_suite.pull_requests[1].number && github.event.check_suite.pull_requests[0].number) || format('run-{0}', github.run_id) }}
@@ -40,7 +42,7 @@ jobs:
       pull-requests: read
     timeout-minutes: 5
     # Read-only discovery yields to normal i5 CI.
-    runs-on: ${{ (vars.FLEET_I5_RUNNERS == 'true' && fromJSON('["Linux","X64","fleet-i5-automerge"]') || fromJSON('["Linux","fleet-ci"]')) }}
+    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON('["Linux","X64","fleet-i5-automerge"]') }}
     outputs:
       pr-numbers: ${{ steps.list.outputs.pr-numbers }}
     steps:
@@ -124,7 +126,7 @@ jobs:
       statuses: read
     timeout-minutes: 10
     # Write credentials only enter the isolated privileged pool.
-    runs-on: ${{ (vars.FLEET_I5_RUNNERS == 'true' && fromJSON('["Linux","X64","fleet-i5-sync"]') || fromJSON('["Linux","fleet-sync"]')) }}
+    runs-on: ${{ github.event.repository.visibility == 'public' && 'ubuntu-latest' || fromJSON('["Linux","X64","fleet-i5-sync"]') }}
     strategy:
       fail-fast: false
       max-parallel: 2
